@@ -69,6 +69,7 @@ const GRPC = {
     LIST_CONVERSATIONS: 'MaZiqc',
     DELETE_CONVERSATION: 'GzXR5e',
     GET_CONVERSATION: 'hNvQHb',
+    GET_USER_STATUS: 'otAQ7b',
 };
 const BATCH_EXEC_HEADERS = {
     [MODEL_HEADER_KEY]: '[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]',
@@ -81,31 +82,170 @@ function buildModelHeader(modelId, capacityTail, modelNumber) {
         'x-goog-ext-73010990-jspb': '[0,0,0]',
     };
 }
+function computeModelCapacity(tierFlags, capabilityFlags) {
+    const tiers = Array.isArray(tierFlags) ? tierFlags : [];
+    const caps = Array.isArray(capabilityFlags) ? capabilityFlags : [];
+    if (tiers.includes(21)) {
+        return { capacity: 1, capacityField: 13 };
+    }
+    if (tiers.includes(22)) {
+        return { capacity: 2, capacityField: 13 };
+    }
+    if (caps.includes(115)) {
+        return { capacity: 4, capacityField: 12 };
+    }
+    if (tiers.includes(16) || caps.includes(106)) {
+        return { capacity: 3, capacityField: 12 };
+    }
+    if (tiers.includes(8) || caps.includes(19)) {
+        return { capacity: 2, capacityField: 12 };
+    }
+    return { capacity: 1, capacityField: 12 };
+}
+function buildAvailableModelHeader(modelId, capacity, capacityField, modelNumber) {
+    const tail = capacityField === 13 ? `null,${capacity}` : String(capacity);
+    return buildModelHeader(modelId, tail, modelNumber);
+}
+function parseAvailableModelsFromRpc(parts) {
+    if (!Array.isArray(parts)) {
+        return [];
+    }
+    for (const part of parts) {
+        let partBody = null;
+        if (Array.isArray(part) && part[0] === 'wrb.fr') {
+            if (part[1] && part[1] !== GRPC.GET_USER_STATUS) {
+                continue;
+            }
+            const bodyVal = part[2];
+            if (typeof bodyVal === 'string') {
+                try {
+                    partBody = JSON.parse(bodyVal);
+                } catch {
+                    partBody = null;
+                }
+            } else if (Array.isArray(bodyVal)) {
+                partBody = bodyVal;
+            }
+        } else if (Array.isArray(part)) {
+            partBody = part;
+        }
+        if (!Array.isArray(partBody)) {
+            continue;
+        }
+        const modelsList = getNestedValue(partBody, [15]);
+        if (!Array.isArray(modelsList)) {
+            continue;
+        }
+        const tierFlags = getNestedValue(partBody, [16], []);
+        const capabilityFlags = getNestedValue(partBody, [17], []);
+        const { capacity, capacityField } = computeModelCapacity(tierFlags, capabilityFlags);
+        const parsedModels = [];
+        const usedSlugs = new Set();
+        for (const mData of modelsList) {
+            if (!Array.isArray(mData) || mData.length === 0) {
+                continue;
+            }
+            const modelId = getNestedValue(mData, [0], '');
+            if (!modelId || typeof modelId !== 'string') {
+                continue;
+            }
+            const categoryName = String(getNestedValue(mData, [1], '') || getNestedValue(mData, [10], '')).trim();
+            const displayName = String(getNestedValue(mData, [11], '') || getNestedValue(mData, [19], '') || getNestedValue(mData, [1], '')).trim();
+            const description = String(getNestedValue(mData, [12], '') || getNestedValue(mData, [2], '')).trim();
+            const rawNumber = getNestedValue(mData, [17]);
+            const rawSecondary = getNestedValue(mData, [9]);
+            const modelNumber = typeof rawNumber === 'number'
+                ? rawNumber
+                : (typeof rawSecondary === 'number' ? rawSecondary : 1);
+            const dispLower = displayName.toLowerCase();
+            const catLower = categoryName.toLowerCase();
+            const isAuto = modelNumber === 6 || dispLower === 'auto' || dispLower === 'авто' || catLower === 'auto' || catLower === 'авто';
+            let slug;
+            if (isAuto && !usedSlugs.has('auto')) {
+                slug = 'auto';
+            } else {
+                const ascii = dispLower.replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '');
+                if (ascii && /[a-z]/.test(ascii)) {
+                    slug = ascii.startsWith('gemini-') ? ascii : `gemini-${ascii}`;
+                } else {
+                    slug = modelId;
+                }
+            }
+            if (usedSlugs.has(slug)) {
+                slug = modelId;
+            }
+            usedSlugs.add(slug);
+            let optionName;
+            if (slug === 'auto') {
+                optionName = `⚡ ${displayName || 'Auto'}`;
+            } else {
+                const prettyDisplay = /^\d/.test(displayName)
+                    ? `Gemini ${displayName}`
+                    : (displayName || categoryName || modelId);
+                optionName = (categoryName && catLower !== dispLower)
+                    ? `${prettyDisplay} (${categoryName})`
+                    : prettyDisplay;
+            }
+            const aliasSet = new Set();
+            aliasSet.add(modelId.toLowerCase());
+            aliasSet.add(slug.toLowerCase());
+            if (dispLower) {
+                aliasSet.add(dispLower);
+                const dispSlug = dispLower.replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '');
+                if (dispSlug) {
+                    aliasSet.add(dispSlug);
+                    aliasSet.add(dispSlug.startsWith('gemini-') ? dispSlug : `gemini-${dispSlug}`);
+                }
+            }
+            if (catLower) {
+                aliasSet.add(catLower);
+                const catSlug = catLower.replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '');
+                if (catSlug) {
+                    aliasSet.add(catSlug);
+                    aliasSet.add(catSlug.startsWith('gemini-') ? catSlug : `gemini-${catSlug}`);
+                }
+            }
+            if (slug.startsWith('gemini-')) {
+                aliasSet.add(slug.slice(7));
+            }
+            parsedModels.push({
+                modelId,
+                slug,
+                name: slug,
+                displayName: displayName || categoryName || modelId,
+                categoryName,
+                optionName,
+                description,
+                capacity,
+                capacityField,
+                modelNumber,
+                header: buildAvailableModelHeader(modelId, capacity, capacityField, modelNumber),
+                aliases: Array.from(aliasSet),
+            });
+        }
+        if (parsedModels.length > 0) {
+            return parsedModels;
+        }
+    }
+    return [];
+}
+const DYNAMIC_MODELS_CACHE = new Map();
+const DYNAMIC_MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
 const CANONICAL_MODELS = [
     {
-        name: '⚡ Gemini Flash (Latest / Auto)',
-        value: 'flash-latest',
-        description: 'Automatically uses newest active Flash model (3.8, 3.9, etc.)',
+        name: '⚡ Auto',
+        value: 'auto',
+        description: 'Adapts to your needs (Google default)',
     },
     {
-        name: 'Gemini 3.8 Flash',
-        value: 'gemini-3.8-flash',
-        description: 'Current standard fast model',
+        name: 'Gemini 4 Hydrogen (Everyday tasks)',
+        value: 'gemini-4-hydrogen',
+        description: 'Fast model for everyday tasks',
     },
     {
-        name: 'Gemini 3.5 Flash-Lite',
-        value: 'gemini-3.5-flash-lite',
-        description: 'Fastest lightweight model',
-    },
-    {
-        name: 'Gemini 3.1 Pro',
-        value: 'gemini-3.1-pro',
-        description: 'Advanced reasoning model (requires Google One AI Premium)',
-    },
-    {
-        name: 'Gemini 4 Argon',
-        value: 'gemini-4-argon',
-        description: 'Next-gen experimental model (requires Google One AI Premium)',
+        name: 'Gemini 4 Neon (Deep analysis)',
+        value: 'gemini-4-neon',
+        description: 'Advanced reasoning and deep analysis model',
     },
     {
         name: 'Default (Account Model)',
@@ -114,35 +254,26 @@ const CANONICAL_MODELS = [
     },
 ];
 const MODELS = {
-    'flash-latest': {
-        name: 'flash-latest',
-        displayName: '⚡ Gemini Flash (Latest / Auto)',
-        header: null,
-        isLatest: true,
-        advancedOnly: false,
-    },
-    'gemini-3.8-flash': {
-        name: 'gemini-3.8-flash',
-        displayName: 'Gemini 3.8 Flash',
-        header: buildModelHeader('fbb127bbb056c959', 1, 1),
-        advancedOnly: false,
-    },
-    'gemini-3.5-flash-lite': {
-        name: 'gemini-3.5-flash-lite',
-        displayName: 'Gemini 3.5 Flash-Lite',
+    'auto': {
+        name: 'auto',
+        displayName: '⚡ Auto',
         header: buildModelHeader('cf41b0e0dd7d53e5', 1, 6),
+        slotNumber: 6,
+        isAuto: true,
         advancedOnly: false,
     },
-    'gemini-3.1-pro': {
-        name: 'gemini-3.1-pro',
-        displayName: 'Gemini 3.1 Pro',
-        header: buildModelHeader('9d8ca3786ebdfbea', 1, 3),
-        advancedOnly: true,
+    'gemini-4-hydrogen': {
+        name: 'gemini-4-hydrogen',
+        displayName: 'Gemini 4 Hydrogen',
+        header: buildModelHeader('fbb127bbb056c959', 1, 1),
+        slotNumber: 1,
+        advancedOnly: false,
     },
-    'gemini-4-argon': {
-        name: 'gemini-4-argon',
-        displayName: 'Gemini 4 Argon',
-        header: buildModelHeader('797f3d0293f288ad', 1, 5),
+    'gemini-4-neon': {
+        name: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon',
+        header: buildModelHeader('9d8ca3786ebdfbea', 1, 3),
+        slotNumber: 3,
         advancedOnly: true,
     },
     'default': {
@@ -151,35 +282,76 @@ const MODELS = {
         header: null,
         advancedOnly: false,
     },
-    // Backward compatibility aliases
+    // Backward compatibility aliases (upgraded dynamically to live account models by slotNumber)
+    'flash-latest': {
+        name: 'flash-latest',
+        displayName: 'Gemini 4 Hydrogen',
+        header: buildModelHeader('fbb127bbb056c959', 1, 1),
+        slotNumber: 1,
+        isLatest: true,
+        advancedOnly: false,
+    },
+    'gemini-3.8-flash': {
+        name: 'gemini-3.8-flash',
+        displayName: 'Gemini 4 Hydrogen',
+        header: buildModelHeader('fbb127bbb056c959', 1, 1),
+        slotNumber: 1,
+        advancedOnly: false,
+    },
     'gemini-3.6-flash': {
         name: 'gemini-3.6-flash',
-        displayName: 'Gemini 3.8 Flash',
+        displayName: 'Gemini 4 Hydrogen',
         header: buildModelHeader('fbb127bbb056c959', 1, 1),
+        slotNumber: 1,
         advancedOnly: false,
     },
     'gemini-flash': {
         name: 'gemini-flash',
-        displayName: 'Gemini 3.8 Flash',
+        displayName: 'Gemini 4 Hydrogen',
         header: buildModelHeader('fbb127bbb056c959', 1, 1),
+        slotNumber: 1,
+        advancedOnly: false,
+    },
+    'gemini-3.5-flash-lite': {
+        name: 'gemini-3.5-flash-lite',
+        displayName: '⚡ Auto',
+        header: buildModelHeader('cf41b0e0dd7d53e5', 1, 6),
+        slotNumber: 6,
         advancedOnly: false,
     },
     'gemini-flash-lite': {
         name: 'gemini-flash-lite',
-        displayName: 'Gemini 3.5 Flash-Lite',
+        displayName: '⚡ Auto',
         header: buildModelHeader('cf41b0e0dd7d53e5', 1, 6),
+        slotNumber: 6,
         advancedOnly: false,
+    },
+    'gemini-3.1-pro': {
+        name: 'gemini-3.1-pro',
+        displayName: 'Gemini 4 Neon',
+        header: buildModelHeader('9d8ca3786ebdfbea', 1, 3),
+        slotNumber: 3,
+        advancedOnly: true,
     },
     'gemini-3.1-pro-preview': {
         name: 'gemini-3.1-pro-preview',
-        displayName: 'Gemini 3.1 Pro',
+        displayName: 'Gemini 4 Neon',
         header: buildModelHeader('9d8ca3786ebdfbea', 1, 3),
+        slotNumber: 3,
         advancedOnly: true,
     },
     'gemini-pro': {
         name: 'gemini-pro',
-        displayName: 'Gemini 3.1 Pro',
+        displayName: 'Gemini 4 Neon',
         header: buildModelHeader('9d8ca3786ebdfbea', 1, 3),
+        slotNumber: 3,
+        advancedOnly: true,
+    },
+    'gemini-4-argon': {
+        name: 'gemini-4-argon',
+        displayName: 'Gemini 4 Neon',
+        header: buildModelHeader('9d8ca3786ebdfbea', 1, 3),
+        slotNumber: 3,
         advancedOnly: true,
     },
 };
@@ -229,6 +401,43 @@ function parseCookieJson(cookieInput) {
         throw new n8n_workflow_1.NodeOperationError({}, 'Failed to parse cookie input. Please provide a valid JSON array or a Cookie header string.');
     }
     return {};
+}
+function extractCookiesFromCredentials(credentials) {
+    let cookies = {};
+    if (credentials.authMode === 'cookieString') {
+        cookies = parseCookieString(credentials.cookieString);
+    }
+    else if (credentials.authMode === 'cookieJson') {
+        cookies = parseCookieJson(credentials.cookieJson);
+    }
+    else {
+        if (credentials.secure1Psid) {
+            cookies['__Secure-1PSID'] = credentials.secure1Psid;
+        }
+        if (credentials.secure1Psidts) {
+            cookies['__Secure-1PSIDTS'] = credentials.secure1Psidts;
+        }
+        if (credentials.secure1Psidcc) {
+            cookies['__Secure-1PSIDCC'] = credentials.secure1Psidcc;
+        }
+    }
+    // Auto-detect fallback across all credential fields if __Secure-1PSID is missing
+    if (!cookies['__Secure-1PSID']) {
+        if (credentials.cookieString) {
+            const fb = parseCookieString(credentials.cookieString);
+            if (fb['__Secure-1PSID']) cookies = { ...cookies, ...fb };
+        }
+        if (!cookies['__Secure-1PSID'] && credentials.cookieJson) {
+            const fb = parseCookieJson(credentials.cookieJson);
+            if (fb['__Secure-1PSID']) cookies = { ...cookies, ...fb };
+        }
+        if (!cookies['__Secure-1PSID'] && credentials.secure1Psid) {
+            cookies['__Secure-1PSID'] = credentials.secure1Psid;
+            if (credentials.secure1Psidts) cookies['__Secure-1PSIDTS'] = credentials.secure1Psidts;
+            if (credentials.secure1Psidcc) cookies['__Secure-1PSIDCC'] = credentials.secure1Psidcc;
+        }
+    }
+    return cookies;
 }
 function getCookieCachePath() {
     return '/tmp/.gemini_cookie_cache.json';
@@ -664,6 +873,8 @@ class GeminiWebClient {
         this.proxy = proxy;
         this.detectedFastModelId = null;
         this.detectedThinkModelId = null;
+        this.availableModels = [];
+        this.availableModelsLoaded = false;
         this.reqId = Math.floor(Math.random() * 90000) + 10000;
         this.clientSessionUuid = generateUUID().toUpperCase();
     }
@@ -779,6 +990,9 @@ class GeminiWebClient {
         this.cookies = parseSetCookieHeaders(res.headers, this.cookies);
         saveCookieCache(this.cookies['__Secure-1PSID'], this.cookies);
         this.reqId = Math.floor(Math.random() * 90000) + 10000;
+        try {
+            await this.fetchAvailableModels(true);
+        } catch {}
         return {
             success: true,
             hasAccessToken: !!snlm0e,
@@ -786,10 +1000,98 @@ class GeminiWebClient {
             hasSessionId: !!fdrfje,
             language: this.language,
             cookieCount: Object.keys(this.cookies).length,
+            availableModels: this.availableModels.map(m => ({
+                id: m.modelId,
+                value: m.slug,
+                name: m.optionName,
+                description: m.description,
+                modelNumber: m.modelNumber,
+            })),
             message: snlm0e
                 ? 'Cookie is valid. Access token successfully extracted from Gemini.'
                 : 'Connected but access token not found. Some features may not work.',
         };
+    }
+    async fetchAvailableModels(force = false) {
+        if (!force && this.availableModelsLoaded) {
+            return this.availableModels;
+        }
+        if (!this.accessToken) {
+            await this.init();
+        }
+        try {
+            const parts = await this.batchExecute([{
+                rpcid: GRPC.GET_USER_STATUS,
+                payload: '[]',
+            }], { skipInit: true });
+            const models = parseAvailableModelsFromRpc(parts);
+            if (models.length > 0) {
+                this.availableModels = models;
+                this.availableModelsLoaded = true;
+                console.log('[GeminiWebClient] AVAILABLE MODELS:', models.map(m => ({
+                    modelId: m.modelId,
+                    slug: m.slug,
+                    displayName: m.displayName,
+                    categoryName: m.categoryName,
+                    modelNumber: m.modelNumber,
+                    capacity: m.capacity,
+                })));
+            }
+        } catch (err) {
+            console.warn(`[GeminiWebClient] Failed to fetch dynamic models via otAQ7b: ${err.message}`);
+        }
+        return this.availableModels;
+    }
+    resolveModel(requestedModelKey) {
+        const key = (requestedModelKey || 'auto').trim();
+        const keyLower = key.toLowerCase();
+        if (keyLower === 'default') {
+            return MODELS['default'];
+        }
+        if (this.availableModels.length > 0) {
+            const exact = this.availableModels.find(m => m.slug === key || m.modelId === key);
+            if (exact) {
+                return exact;
+            }
+            const aliasMatch = this.availableModels.find(m =>
+                m.slug.toLowerCase() === keyLower ||
+                m.modelId.toLowerCase() === keyLower ||
+                m.displayName.toLowerCase() === keyLower ||
+                m.categoryName.toLowerCase() === keyLower ||
+                (Array.isArray(m.aliases) && m.aliases.includes(keyLower))
+            );
+            if (aliasMatch) {
+                return aliasMatch;
+            }
+            let slot = MODELS[key]?.slotNumber;
+            if (!slot) {
+                if (keyLower.includes('neon') || keyLower.includes('pro') || keyLower.includes('argon') || keyLower.includes('think')) {
+                    slot = 3;
+                } else if (keyLower.includes('hydrogen') || keyLower.includes('flash') || keyLower.includes('fast')) {
+                    slot = 1;
+                } else if (keyLower.includes('auto') || keyLower.includes('lite')) {
+                    slot = 6;
+                }
+            }
+            if (slot) {
+                const slotMatch = this.availableModels.find(m => m.modelNumber === slot);
+                if (slotMatch) {
+                    return slotMatch;
+                }
+            }
+            if (keyLower === 'auto' || keyLower === 'flash-latest') {
+                return this.availableModels[0];
+            }
+        }
+        if ((keyLower === 'flash-latest' || keyLower === 'gemini-4-hydrogen') && this.detectedFastModelId) {
+            return {
+                name: key,
+                displayName: 'Gemini 4 Hydrogen',
+                header: buildModelHeader(this.detectedFastModelId, 1, 1),
+                advancedOnly: false,
+            };
+        }
+        return MODELS[key] || MODELS['auto'];
     }
     async uploadFile(fileBuffer, mimeType = 'application/octet-stream', fileName = 'file.bin') {
         const safeFileName = fileName
@@ -862,20 +1164,10 @@ class GeminiWebClient {
         if (!this.accessToken) {
             await this.init();
         }
-        const requestedModelKey = params.model || 'flash-latest';
-        let model = MODELS[requestedModelKey] || MODELS['flash-latest'];
-        if (requestedModelKey === 'flash-latest' || model.isLatest) {
-            if (this.detectedFastModelId) {
-                model = {
-                    name: 'flash-latest',
-                    displayName: '⚡ Gemini Flash (Latest / Auto)',
-                    header: buildModelHeader(this.detectedFastModelId, 1, 1),
-                    advancedOnly: false,
-                };
-            } else {
-                model = MODELS['gemini-3.8-flash'];
-            }
-        }
+        const requestedModelKey = params.model || 'auto';
+        const model = this.resolveModel(requestedModelKey);
+        const isExtendedThinking = params.extendedThinking === true || params.thinkingLevel === 'extended' || params.thinkingLevel === 'high';
+        const thinkingFlag = isExtendedThinking ? 2 : 1;
         // Ensure metadata is always a normalized 10-element array
         let metadataInput = params.metadata;
         if (typeof metadataInput === 'string' && metadataInput.trim()) {
@@ -959,7 +1251,7 @@ class GeminiWebClient {
         inner[61] = [];
         inner[68] = 1;
         inner[79] = 1;
-        inner[80] = 1;
+        inner[80] = thinkingFlag;
         // Build URL params
         const urlParams = new URLSearchParams({
             hl: this.language,
@@ -983,9 +1275,7 @@ class GeminiWebClient {
                     if (typeof modelNumber === 'number') {
                         inner[79] = modelNumber;
                     }
-                    if (params.extendedThinking) {
-                        headerArray.push(1); // extended_thinking flag
-                    }
+                    headerArray.push(thinkingFlag);
                     headerArray.push(this.clientSessionUuid);
                     modelHeaders[MODEL_HEADER_KEY] = JSON.stringify(headerArray);
                 } catch {}
@@ -1252,8 +1542,8 @@ class GeminiWebClient {
     // ========================================================================
     // Batch Execute (for Gems management and other RPC calls)
     // ========================================================================
-    async batchExecute(payloads) {
-        if (!this.accessToken) {
+    async batchExecute(payloads, opts = {}) {
+        if (!opts.skipInit && !this.accessToken) {
             await this.init();
         }
         const reqId = this.reqId;
@@ -1915,9 +2205,32 @@ class GeminiWeb {
                     typeOptions: {
                         loadOptionsMethod: 'getModels',
                     },
-                    options: CANONICAL_MODELS,
-                    default: 'flash-latest',
-                    description: 'Choose the Gemini model to use (Advanced models require Google One AI Premium)',
+                    default: 'auto',
+                    description: 'Choose the Gemini model to use (dynamically fetched from your Google account)',
+                    displayOptions: {
+                        show: {
+                            operation: ['generate', 'chat'],
+                        },
+                    },
+                },
+                {
+                    displayName: 'Thinking Level',
+                    name: 'thinkingLevel',
+                    type: 'options',
+                    options: [
+                        {
+                            name: 'Standard',
+                            value: 'standard',
+                            description: 'Standard reasoning depth (default)',
+                        },
+                        {
+                            name: 'Extended / High',
+                            value: 'extended',
+                            description: 'Extended thinking / deeper reasoning',
+                        },
+                    ],
+                    default: 'standard',
+                    description: 'Reasoning depth level (Уровень рассуждений)',
                     displayOptions: {
                         show: {
                             operation: ['generate', 'chat'],
@@ -2194,9 +2507,7 @@ class GeminiWeb {
         };
         this.methods = {
             loadOptions: {
-                async getModels() {
-                    return CANONICAL_MODELS;
-                },
+                getModels: loadGeminiModels,
             },
         };
     }
@@ -2205,41 +2516,8 @@ class GeminiWeb {
         const returnData = [];
         // Get credentials
         const credentials = await this.getCredentials('geminiWebApi');
-        // Parse cookies based on auth mode
-        let cookies = {};
-        if (credentials.authMode === 'cookieString') {
-            cookies = parseCookieString(credentials.cookieString);
-        }
-        else if (credentials.authMode === 'cookieJson') {
-            cookies = parseCookieJson(credentials.cookieJson);
-        }
-        else {
-            if (credentials.secure1Psid) {
-                cookies['__Secure-1PSID'] = credentials.secure1Psid;
-            }
-            if (credentials.secure1Psidts) {
-                cookies['__Secure-1PSIDTS'] = credentials.secure1Psidts;
-            }
-            if (credentials.secure1Psidcc) {
-                cookies['__Secure-1PSIDCC'] = credentials.secure1Psidcc;
-            }
-        }
-        // Auto-detect fallback across all credential fields if __Secure-1PSID is missing
-        if (!cookies['__Secure-1PSID']) {
-            if (credentials.cookieString) {
-                const fb = parseCookieString(credentials.cookieString);
-                if (fb['__Secure-1PSID']) cookies = { ...cookies, ...fb };
-            }
-            if (!cookies['__Secure-1PSID'] && credentials.cookieJson) {
-                const fb = parseCookieJson(credentials.cookieJson);
-                if (fb['__Secure-1PSID']) cookies = { ...cookies, ...fb };
-            }
-            if (!cookies['__Secure-1PSID'] && credentials.secure1Psid) {
-                cookies['__Secure-1PSID'] = credentials.secure1Psid;
-                if (credentials.secure1Psidts) cookies['__Secure-1PSIDTS'] = credentials.secure1Psidts;
-                if (credentials.secure1Psidcc) cookies['__Secure-1PSIDCC'] = credentials.secure1Psidcc;
-            }
-        }
+        // Parse cookies based on auth mode (with auto-detect fallback)
+        const cookies = extractCookiesFromCredentials(credentials);
         console.log('[GeminiWebClient] CREDENTIALS DEBUG:', {
             authMode: credentials.authMode,
             hasCookieString: !!credentials.cookieString,
@@ -2500,6 +2778,7 @@ class GeminiWeb {
         // Content Generation Operations (per-item processing)
         // ====================================================================
         const model = this.getNodeParameter('model', 0);
+        const thinkingLevel = this.getNodeParameter('thinkingLevel', 0, 'standard');
         const temporary = this.getNodeParameter('temporary', 0);
         const responseFormat = this.getNodeParameter('responseFormat', 0);
         const gemId = this.getNodeParameter('gemId', 0) || null;
@@ -2606,6 +2885,7 @@ class GeminiWeb {
                 const response = await client.generateContent({
                     prompt,
                     model,
+                    thinkingLevel,
                     metadata,
                     temporary,
                     gemId,
@@ -2703,11 +2983,44 @@ class GeminiWeb {
         return [returnData];
     }
 }
+async function loadGeminiModels() {
+    try {
+        const credentials = await this.getCredentials('geminiWebApi');
+        const cookies = extractCookiesFromCredentials(credentials);
+        if (!cookies['__Secure-1PSID']) {
+            return CANONICAL_MODELS;
+        }
+        const proxyUrl = credentials.proxyUrl || '';
+        const cacheKey = `${cookies['__Secure-1PSID'].substring(0, 32)}|${proxyUrl}`;
+        const cached = DYNAMIC_MODELS_CACHE.get(cacheKey);
+        if (cached && (Date.now() - cached.ts) < DYNAMIC_MODELS_CACHE_TTL_MS) {
+            return cached.options;
+        }
+        const client = new GeminiWebClient(cookies, parseProxy(proxyUrl));
+        client.timeout = 15000;
+        const models = await client.fetchAvailableModels(true);
+        if (Array.isArray(models) && models.length > 0) {
+            const options = models.map(m => ({
+                name: m.optionName,
+                value: m.slug,
+                description: m.description || m.categoryName || `Model ID: ${m.modelId}`,
+            }));
+            options.push({
+                name: 'Default (Account Model)',
+                value: 'default',
+                description: 'Account default model without override header',
+            });
+            DYNAMIC_MODELS_CACHE.set(cacheKey, { ts: Date.now(), options });
+            return options;
+        }
+    } catch (err) {
+        console.warn(`[GeminiWeb] Dynamic model load failed, using fallback models: ${err.message}`);
+    }
+    return CANONICAL_MODELS;
+}
 GeminiWeb.prototype.methods = {
     loadOptions: {
-        async getModels() {
-            return CANONICAL_MODELS;
-        },
+        getModels: loadGeminiModels,
     },
 };
 exports.GeminiWeb = GeminiWeb;

@@ -7,7 +7,8 @@ This node reverse-engineers the Gemini web interface to send prompts and receive
 ## Features
 
 - **No API Key Required** — Uses your Google browser cookies for authentication
-- **Multiple Models** — Supports Gemini 3 Pro, Flash, Thinking, Plus, and Advanced models
+- **Dynamic Model Discovery** — Automatically fetches available models from your Google account via `otAQ7b` (Gemini 4 Auto, Hydrogen, Neon, etc.)
+- **Thinking Level** — Supports Standard and Extended / High reasoning depth (`Уровень рассуждений`)
 - **Multi-turn Chat** — Continue conversations using metadata from previous responses
 - **Gemini Gems Support** — List, create, update, delete, and use Gems as system prompts
 - **Temporary Mode** — Send messages without saving to Gemini history
@@ -121,19 +122,20 @@ Gems are custom AI assistants with predefined system prompts. You can use them t
 
 ## Available Models
 
-| Model | Description | Tier |
-|-------|-------------|------|
-| Gemini 3 Pro | Most capable general model | Basic |
-| Gemini 3 Flash | Fast and capable | Basic |
-| Gemini 3 Flash Thinking | Extended reasoning with thinking | Basic |
-| Gemini 3 Pro Plus | Enhanced Pro with higher limits | Plus |
-| Gemini 3 Flash Plus | Enhanced Flash with higher limits | Plus |
-| Gemini 3 Flash Thinking Plus | Extended reasoning with higher limits | Plus |
-| Gemini 3 Pro Advanced | Top-tier Pro model | Advanced |
-| Gemini 3 Flash Advanced | Top-tier Flash model | Advanced |
-| Gemini 3 Flash Thinking Advanced | Top-tier thinking model | Advanced |
+Models are **discovered dynamically** from your Google account at runtime via the internal `otAQ7b` (`GetUserStatus`) RPC, so the dropdown stays up to date automatically when Google updates its model lineup.
 
-> **Note**: Plus and Advanced tier models require a Google One AI Premium subscription or equivalent.
+If the account lookup is unavailable (e.g. missing credentials or transient network error), the node falls back to the current Gemini 4 lineup:
+
+| Model | Value | Description |
+|-------|-------|-------------|
+| ⚡ Auto | `auto` | Adapts to your needs (Google default) |
+| Gemini 4 Hydrogen (Everyday tasks) | `gemini-4-hydrogen` | Fast model for everyday tasks |
+| Gemini 4 Neon (Deep analysis) | `gemini-4-neon` | Advanced reasoning and deep analysis model |
+| Default (Account Model) | `default` | Account default model without override header |
+
+You can also select **Thinking Level** (`Standard` or `Extended / High`) for `Generate Content` and `Chat` operations.
+
+> **Note**: Legacy model values (`flash-latest`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-pro`, `gemini-4-argon`, `gemini-flash`, `gemini-pro`, etc.) remain supported as backward-compatibility aliases and map automatically to your account's active models.
 
 ## Important Notes
 
