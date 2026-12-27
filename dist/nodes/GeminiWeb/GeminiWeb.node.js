@@ -464,7 +464,9 @@ function saveCookieCache(psid, cookies) {
         }
         const key = psid ? psid.substring(0, 32) : 'default';
         data[key] = { cookies, updatedAt: Date.now() };
-        fs.writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+        const tmpPath = `${p}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+        fs.renameSync(tmpPath, p);
     } catch {}
 }
 function cookieStr(cookies) {
@@ -763,6 +765,8 @@ async function nativeHttpsPost(url, body, options = {}) {
                 stream = res;
             }
 
+            const { StringDecoder } = require('string_decoder');
+            const utf8Decoder = new StringDecoder('utf8');
             const chunks = [];
             let accumulatedText = '';
 
@@ -784,8 +788,9 @@ async function nativeHttpsPost(url, body, options = {}) {
             };
 
             stream.on('data', (chunk) => {
-                chunks.push(chunk);
-                accumulatedText += chunk.toString('utf-8');
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                chunks.push(buf);
+                accumulatedText += utf8Decoder.write(buf);
                 if (options.checkDone) {
                     try {
                         if (options.checkDone(accumulatedText)) {
@@ -809,6 +814,7 @@ async function nativeHttpsPost(url, body, options = {}) {
 
             stream.on('end', () => {
                 if (isSettled) return;
+                accumulatedText += utf8Decoder.end();
                 let fullText = accumulatedText;
                 if (!fullText && chunks.length > 0) {
                     try {
@@ -830,6 +836,8 @@ async function nativeHttpsPost(url, body, options = {}) {
 
             stream.on('error', (err) => {
                 if (isSettled) return;
+                clearIdleTimer();
+                accumulatedText += utf8Decoder.end();
                 if (accumulatedText.length > 0) {
                     finalize(accumulatedText);
                 } else {
@@ -840,6 +848,8 @@ async function nativeHttpsPost(url, body, options = {}) {
 
             res.on('error', (err) => {
                 if (isSettled) return;
+                clearIdleTimer();
+                accumulatedText += utf8Decoder.end();
                 if (accumulatedText.length > 0) {
                     finalize(accumulatedText);
                 } else {
@@ -1304,12 +1314,6 @@ class GeminiWebClient {
                         if (parsed && (parsed.done === true || (parsed.metadata && parsed.metadata[9]))) {
                             return true;
                         }
-                        if (parsed && parsed.text && (
-                            parsed.text.includes('</ElicitationsGroup>') ||
-                            (parsed.text.includes('<FollowUp') && parsed.text.includes('/>'))
-                        )) {
-                            return true;
-                        }
                     } catch (e) {
                         if (e.message && (e.message.includes('Gemini API error') || e.message.includes('1097'))) {
                             return true;
@@ -1332,6 +1336,9 @@ class GeminiWebClient {
             }
             try {
                 const parsed = this.parseResponse(res.data, currentModel ? currentModel.name : 'default');
+                if (reqMetadata[0] && parsed.conversationId && parsed.conversationId !== reqMetadata[0]) {
+                    console.warn(`[GeminiWebClient] WARNING: conversationId changed! expected=${reqMetadata[0]} got=${parsed.conversationId} (model=${currentModel ? currentModel.name : 'default'}, attempt=${attempt})`);
+                }
                 const textLower = (parsed.text || '').toLowerCase();
                 const isRefusal = (
                     textLower.includes('не могу помочь вам с этим') ||
@@ -1341,22 +1348,16 @@ class GeminiWebClient {
                     textLower.includes('just a language model')
                 );
                 if (isRefusal && attempt < 2) {
-                    console.log(`[GeminiWebClient] Google canned refusal detected: "${parsed.text}". Retrying with default model...`);
+                    console.log(`[GeminiWebClient] Google canned refusal detected (attempt=${attempt}, cid=${reqMetadata[0] || 'new'}): "${parsed.text}". Retrying with default model while preserving conversation metadata...`);
                     currentModel = MODELS['default'];
-                    if (inner[2] && inner[2][0]) {
-                        inner[2] = ['', '', '', null, null, null, null, null, null, ''];
-                    }
                     inner[79] = 1;
                     continue;
                 }
                 return parsed;
             } catch (err) {
                 if (err.message && err.message.includes('1097') && attempt < 2) {
-                    // Fast fallback: reset model to default and reset metadata to clean generation
+                    console.log(`[GeminiWebClient] Error 1097 detected (attempt=${attempt}, cid=${reqMetadata[0] || 'new'}). Retrying with default model while preserving conversation metadata...`);
                     currentModel = MODELS['default'];
-                    if (inner[2] && inner[2][0]) {
-                        inner[2] = ['', '', '', null, null, null, null, null, null, ''];
-                    }
                     inner[79] = 1;
                     continue;
                 }
